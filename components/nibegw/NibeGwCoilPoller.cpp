@@ -3,8 +3,14 @@
 #include "NibeGw.h"
 #include "esphome/core/log.h"
 
+#include <algorithm>
+
 #ifdef USE_MQTT
 #include "esphome/components/mqtt/mqtt_client.h"
+#endif
+
+#ifdef USE_WEBSERVER
+#include "NibeGwPriorityHandler.h"
 #endif
 
 namespace esphome {
@@ -34,6 +40,34 @@ void NibeGwCoilPoller::register_writable(NibeGwCoilNumber *number) {
   writable_numbers_.push_back(number);
 }
 
+void NibeGwCoilPoller::add_priority_read(uint16_t address, uint32_t ttl_ms) {
+  uint32_t now = millis();
+  uint32_t expires = now + ttl_ms;
+
+  for (auto &pr : priority_reads_) {
+    if (pr.address == address) {
+      pr.expires_at = expires;
+      ESP_LOGD(TAG, "Priority read extended for coil %u (%u ms)", (unsigned) address,
+               (unsigned) ttl_ms);
+      return;
+    }
+  }
+
+  if (priority_reads_.size() >= PRIORITY_MAX) {
+    // Drop the entry that expires soonest to make room.
+    auto oldest = std::min_element(priority_reads_.begin(), priority_reads_.end(),
+                                   [](const PriorityRead &a, const PriorityRead &b) {
+                                     return a.expires_at < b.expires_at;
+                                   });
+    if (oldest != priority_reads_.end()) {
+      priority_reads_.erase(oldest);
+    }
+  }
+
+  priority_reads_.push_back({address, expires, 0});
+  ESP_LOGD(TAG, "Priority read requested for coil %u (%u ms)", (unsigned) address, (unsigned) ttl_ms);
+}
+
 void NibeGwCoilPoller::setup() {
   if (buffer_mode_ == BUFFER_MODE_HISTORY && buffer_size_bytes_ > 0) {
     size_t capacity = buffer_size_bytes_ / sizeof(BufferEntry);
@@ -54,6 +88,14 @@ void NibeGwCoilPoller::setup() {
   gw_->add_listener(MODBUS40, MODBUS_WRITE_RESP,
                      [this](const request_data_type &data) { this->on_write_response_received(data); });
 
+#ifdef USE_WEBSERVER
+  if (web_server_base::global_web_server_base != nullptr) {
+    web_server_base::global_web_server_base->init();
+    web_server_base::global_web_server_base->add_handler(new NibeGwPriorityHandler(this));
+    ESP_LOGI(TAG, "Registered /nibegw/priority endpoint");
+  }
+#endif
+
   ESP_LOGI(TAG, "Coil poller set up with %zu coils in %zu poll groups, %zu writable",
            coils_.size(), poll_groups_.size(), writable_numbers_.size());
 }
@@ -68,12 +110,42 @@ void NibeGwCoilPoller::loop() {
   }
   was_connected_ = connected;
 
+  // Timed on-demand priority reads: keep re-reading requested addresses at the
+  // front of the READ queue until their TTL expires. These are queued before
+  // normal polling so they win the queue slots.
+  auto &queue = gw_->get_request_queue(MODBUS40, READ_TOKEN);
+  for (auto it = priority_reads_.begin(); it != priority_reads_.end();) {
+    if ((int32_t) (now - it->expires_at) >= 0) {
+      ESP_LOGD(TAG, "Priority read expired for coil %u", (unsigned) it->address);
+      it = priority_reads_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (!priority_reads_.empty()) {
+    size_t available = (queue.size() < QUEUE_CAPACITY) ? QUEUE_CAPACITY - queue.size() : 0;
+    for (auto &pr : priority_reads_) {
+      if (available == 0) {
+        break;
+      }
+      if (now - pr.last_sent < PRIORITY_RETRY_MS) {
+        continue;
+      }
+      auto request = build_read_request_for(pr.address);
+      if (!request.empty()) {
+        ESP_LOGD(TAG, "Priority read coil %u", (unsigned) pr.address);
+        gw_->add_priority_request(MODBUS40, READ_TOKEN, std::move(request));
+        pr.last_sent = now;
+        available--;
+      }
+    }
+  }
+
   // Queue coil read requests in batches per group. While a group's poll
   // interval has elapsed, keep topping up the shared request queue on every
   // loop tick until the whole group has been cycled (poll_offset wraps back to
   // 0). Only then restart the interval timer. This keeps the READ_TOKEN
   // pipeline full instead of trickling BATCH_SIZE coils once per interval.
-  auto &queue = gw_->get_request_queue(MODBUS40, READ_TOKEN);
   for (auto &group : poll_groups_) {
     if (group.coil_indices.empty()) {
       continue;
@@ -141,6 +213,27 @@ request_data_type NibeGwCoilPoller::build_read_request(PollGroup &group) {
   packet.push_back(0x02);  // length: 2 bytes (one address)
   packet.push_back(addr & 0xFF);
   packet.push_back((addr >> 8) & 0xFF);
+
+  uint8_t checksum = 0;
+  for (auto b : packet) {
+    checksum ^= b;
+  }
+  if (checksum == 0x5C) {
+    checksum = 0xC5;
+  }
+  packet.push_back(checksum);
+
+  return packet;
+}
+
+request_data_type NibeGwCoilPoller::build_read_request_for(uint16_t address) {
+  // Single-address read request used by the timed priority path.
+  request_data_type packet;
+  packet.push_back(STARTBYTE_SLAVE);
+  packet.push_back(READ_TOKEN);
+  packet.push_back(0x02);
+  packet.push_back(address & 0xFF);
+  packet.push_back((address >> 8) & 0xFF);
 
   uint8_t checksum = 0;
   for (auto b : packet) {

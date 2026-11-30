@@ -1,5 +1,7 @@
 #pragma once
 
+#include "esphome/core/defines.h"
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -50,6 +52,14 @@ struct PollGroup {
   uint32_t last_poll{0};
 };
 
+// On-demand priority read: keep reading this address at a high priority until
+// expires_at (millis). Used by the /nibegw/priority HTTP task.
+struct PriorityRead {
+  uint16_t address;
+  uint32_t expires_at;
+  uint32_t last_sent;
+};
+
 class NibeGwCoilPoller : public Component {
  public:
   void set_gw(NibeGwComponent *gw) { gw_ = gw; }
@@ -65,6 +75,12 @@ class NibeGwCoilPoller : public Component {
   // Register a number entity for write response dispatch
   void register_writable(NibeGwCoilNumber *number);
 
+  // Request priority reads of a coil for a limited time (on-demand confirmation path).
+  // Adds/updates the address in the timed priority set; the poller then keeps
+  // queuing priority reads for it until ttl_ms elapses.
+  void add_priority_read(uint16_t address, uint32_t ttl_ms);
+  const std::vector<PriorityRead> &get_priority_reads() const { return priority_reads_; }
+
   void setup() override;
   void loop() override;
   void dump_config() override;
@@ -77,6 +93,7 @@ class NibeGwCoilPoller : public Component {
   static float decode_coil_value(const uint8_t *data, CoilSize size, uint16_t factor);
   static uint8_t coil_data_bytes(CoilSize size);
   request_data_type build_read_request(PollGroup &group);
+  request_data_type build_read_request_for(uint16_t address);
   void on_data_msg_received(const request_data_type &data);
   void on_read_response_received(const request_data_type &data);
   void on_write_response_received(const request_data_type &data);
@@ -86,6 +103,8 @@ class NibeGwCoilPoller : public Component {
 
   static constexpr size_t BATCH_SIZE = 3;           // max coils per group per tick
   static constexpr size_t QUEUE_CAPACITY = NibeGwComponent::get_queue_capacity();
+  static constexpr uint32_t PRIORITY_RETRY_MS = 1500;  // re-read cadence for priority addresses
+  static constexpr size_t PRIORITY_MAX = 8;            // max concurrent priority addresses
 
   NibeGwComponent *gw_{nullptr};
   uint32_t default_poll_interval_ms_{30000};
@@ -99,6 +118,9 @@ class NibeGwCoilPoller : public Component {
 
   // Writable coil entities for write response dispatch
   std::vector<NibeGwCoilNumber *> writable_numbers_;
+
+  // Timed on-demand priority reads (address -> expiry)
+  std::vector<PriorityRead> priority_reads_;
 
   // Buffer for offline storage
   std::vector<BufferEntry> history_buffer_;
