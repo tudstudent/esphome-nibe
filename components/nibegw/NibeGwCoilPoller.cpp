@@ -88,16 +88,23 @@ void NibeGwCoilPoller::setup() {
   gw_->add_listener(MODBUS40, MODBUS_WRITE_RESP,
                      [this](const request_data_type &data) { this->on_write_response_received(data); });
 
-#ifdef USE_WEBSERVER
-  if (web_server_base::global_web_server_base != nullptr) {
-    web_server_base::global_web_server_base->init();
-    web_server_base::global_web_server_base->add_handler(new NibeGwPriorityHandler(this));
-    ESP_LOGI(TAG, "Registered /nibegw/priority endpoint");
-  }
-#endif
-
   ESP_LOGI(TAG, "Coil poller set up with %zu coils in %zu poll groups, %zu writable",
            coils_.size(), poll_groups_.size(), writable_numbers_.size());
+}
+
+void NibeGwCoilPoller::ensure_priority_handler_() {
+#ifdef USE_WEBSERVER
+  if (this->priority_handler_registered_) {
+    return;
+  }
+  auto *base = web_server_base::global_web_server_base;
+  if (base == nullptr || base->get_server() == nullptr) {
+    return;  // web server not started yet; retry from loop()
+  }
+  base->add_handler(new NibeGwPriorityHandler(this));
+  this->priority_handler_registered_ = true;
+  ESP_LOGI(TAG, "Registered /nibegw/priority endpoint");
+#endif
 }
 
 void NibeGwCoilPoller::loop() {
@@ -109,6 +116,10 @@ void NibeGwCoilPoller::loop() {
     flush_buffer();
   }
   was_connected_ = connected;
+
+#ifdef USE_WEBSERVER
+  this->ensure_priority_handler_();
+#endif
 
   // Timed on-demand priority reads: keep re-reading requested addresses at the
   // front of the READ queue until their TTL expires. These are queued before

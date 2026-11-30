@@ -94,6 +94,7 @@ class NibeGwCoilPoller : public Component {
   static uint8_t coil_data_bytes(CoilSize size);
   request_data_type build_read_request(PollGroup &group);
   request_data_type build_read_request_for(uint16_t address);
+  void ensure_priority_handler_();
   void on_data_msg_received(const request_data_type &data);
   void on_read_response_received(const request_data_type &data);
   void on_write_response_received(const request_data_type &data);
@@ -121,6 +122,7 @@ class NibeGwCoilPoller : public Component {
 
   // Timed on-demand priority reads (address -> expiry)
   std::vector<PriorityRead> priority_reads_;
+  bool priority_handler_registered_{false};
 
   // Buffer for offline storage
   std::vector<BufferEntry> history_buffer_;
